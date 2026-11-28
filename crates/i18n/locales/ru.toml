@@ -2805,3 +2805,14 @@
 "Sort by recent activity" = "Сортировать по недавней активности"
 "Keyboard touchpad haptics" = "Тактильный отклик трекпадов на клавиатуре"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Лёгкая вибрация при перемещении по клавишам экранной клавиатуры с помощью трекпадов."
+
+# FreeBSD setup & dependency checks
+"FreeBSD setup required" = "Требуется настройка FreeBSD"
+"Some dependencies or FreeBSD system requirements are missing. Games may fail to launch until these are configured." = "Отсутствуют некоторые зависимости или системные требования FreeBSD. Игры могут не запускаться, пока они не настроены."
+"Missing dependencies" = "Отсутствующие зависимости"
+"Recheck" = "Проверить снова"
+"Copy commands" = "Скопировать команды"
+"Copied to clipboard" = "Скопировано в буфер обмена"
+"All FreeBSD requirements satisfied" = "Все требования FreeBSD выполнены"
+"FreeBSD dependencies & requirements" = "Зависимости и требования FreeBSD"
+"All FreeBSD dependencies and kernel requirements are satisfied." = "Все зависимости и требования ядра FreeBSD выполнены."

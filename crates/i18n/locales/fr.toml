@@ -2696,3 +2696,14 @@
 "Sort by recent activity" = "Trier par activité récente"
 "Keyboard touchpad haptics" = "Retour haptique des pavés tactiles du clavier"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Légère vibration lors du passage sur les touches du clavier virtuel avec les pavés tactiles."
+
+# FreeBSD setup & dependency checks
+"FreeBSD setup required" = "Configuration FreeBSD requise"
+"Some dependencies or FreeBSD system requirements are missing. Games may fail to launch until these are configured." = "Certaines dépendances ou exigences système FreeBSD sont manquantes. Les jeux risquent de ne pas se lancer tant qu'elles ne sont pas configurées."
+"Missing dependencies" = "Dépendances manquantes"
+"Recheck" = "Revérifier"
+"Copy commands" = "Copier les commandes"
+"Copied to clipboard" = "Copié dans le presse-papiers"
+"All FreeBSD requirements satisfied" = "Toutes les exigences FreeBSD sont satisfaites"
+"FreeBSD dependencies & requirements" = "Dépendances et exigences FreeBSD"
+"All FreeBSD dependencies and kernel requirements are satisfied." = "Toutes les dépendances et exigences noyau FreeBSD sont satisfaites."
