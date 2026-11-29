@@ -548,6 +548,13 @@ struct Online {
     vpad_users: HashMap<AppId, bool>,
     /// Games the official Steam client runs (anti-cheat), by install folder.
     official: HashMap<AppId, std::path::PathBuf>,
+    /// Games running on the windowless Steam host. Its Steam engine signs in
+    /// with the same account, and Steam keeps a single gaming session: it kicks
+    /// this connection (`LoggedInElsewhere`) until the host lets go.
+    host_games: HashSet<AppId>,
+    /// When the last windowless host game exited: Steam can keep refusing our
+    /// logon for a moment after the host lets go of the account.
+    host_released: Option<std::time::Instant>,
     /// Games stopped because their Steam DRM refused our steamclient: Play
     /// starts them again (on Valve's engine) once they've closed.
     drm_relaunch: std::collections::HashSet<AppId>,
@@ -595,6 +602,28 @@ fn backoff(attempt: u32) -> u32 {
         0 | 1 => 2,
         n => (5u32 << (n - 2).min(4)).min(60),
     }
+}
+
+/// How long to wait before looking again for a free account while a game's
+/// windowless host holds the Steam session.
+const HOST_RELEASE_POLL: Duration = Duration::from_secs(15);
+
+/// How long Steam can keep refusing our logon after the host lets go.
+const HOST_RELEASE_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether Steam ending our session is temporary: maintenance, a busy server,
+/// or a running game's windowless host signing in on the same account (Steam
+/// then keeps one gaming session and drops ours). Anything else means the saved
+/// login is gone and the player has to sign in again.
+fn logoff_is_temporary(code: i32, host_running: bool) -> bool {
+    matches!(code, 3 | 16 | eresult::SERVICE_UNAVAILABLE | eresult::TRY_ANOTHER_CM)
+        || (host_running && matches!(code, eresult::LOGGED_IN_ELSEWHERE | eresult::LOGON_SESSION_REPLACED))
+}
+
+/// Whether a failed logon only says another session has the account.
+fn is_logged_in_elsewhere(e: &Error) -> bool {
+    matches!(e, Error::Net(net::Error::EResult(code, _))
+        if matches!(*code, eresult::LOGGED_IN_ELSEWHERE | eresult::LOGON_SESSION_REPLACED))
 }
 
 fn unix_now() -> u64 {
@@ -683,6 +712,8 @@ async fn online(
         pad_users: HashSet::new(),
         vpad_users: HashMap::new(),
         official: HashMap::new(),
+        host_games: HashSet::new(),
+        host_released: None,
         drm_relaunch: Default::default(),
         country: String::new(),
         wallet_currency: None,
@@ -1886,6 +1917,13 @@ async fn online(
                 st.stop_flags.remove(&app_id);
                 st.launch_layouts.remove(&app_id);
                 st.official.remove(&app_id);
+                // The host signed in on its own CM session; when the last one
+                // exits, the account is free again.
+                let host_game = st.host_games.remove(&app_id);
+                if host_game {
+                    st.host_released = Some(std::time::Instant::now());
+                }
+                let host_let_go = host_game && st.host_games.is_empty();
                 if st.pad_users.remove(&app_id) {
                     crate::pads::stop();
                 }
@@ -1922,9 +1960,22 @@ async fn online(
                 if st.drm_relaunch.remove(&app_id) {
                     sink(Event::RelaunchForSteamDrm { app_id });
                 }
+                // The host let go of the account: sign back in now instead of
+                // waiting for the next scheduled try.
+                if host_let_go && st.link != Link::Online && st.want_online {
+                    retry_at = Some(tokio::time::Instant::now());
+                }
             }
             _ = sleep_until(retry_at), if retry_at.is_some() && !connecting => {
                 retry_at = None;
+                // The windowless host is signed in for a running game, and
+                // Steam keeps one gaming session: logging on now would only be
+                // refused (or would kick the game). Wait for it to exit, which
+                // schedules an immediate retry.
+                if !st.host_games.is_empty() {
+                    retry_at = Some(tokio::time::Instant::now() + HOST_RELEASE_POLL);
+                    continue;
+                }
                 connecting = true;
                 let attempt = match st.link {
                     Link::Reconnecting { attempt, .. } => attempt,
@@ -1972,8 +2023,17 @@ async fn online(
                             _ => {}
                         }
                     }
-                    // The saved login doesn't work any more: sign in again.
-                    Err(e) => return Ok(e.to_string()),
+                    // The saved login doesn't work any more: sign in again —
+                    // unless Steam is only saying another session has the
+                    // account (a running game's windowless host, or the moment
+                    // it lets go). Those come back on their own.
+                    Err(e) if !(st.host_holds_account() && is_logged_in_elsewhere(&e)) => return Ok(e.to_string()),
+                    Err(e) => {
+                        tracing::info!("can't sign back in while the windowless host holds the account: {e}");
+                        let wait = HOST_RELEASE_POLL.as_secs() as u32;
+                        st.set_link(Link::Reconnecting { attempt: 1, retry_in: wait }, sink);
+                        retry_at = Some(tokio::time::Instant::now() + HOST_RELEASE_POLL);
+                    }
                 }
             }
             Some((generation, dead)) = probe_rx.recv() => {
@@ -2311,8 +2371,7 @@ impl Online {
             }
             emsg::CLIENT_LOGGED_OFF => {
                 let off: CMsgClientLoggedOff = p.body()?;
-                // Maintenance or a busy server: reconnect instead of signing out.
-                if matches!(off.eresult(), 3 | 16 | eresult::SERVICE_UNAVAILABLE | eresult::TRY_ANOTHER_CM) {
+                if logoff_is_temporary(off.eresult(), self.host_holds_account()) {
                     return Ok(Some(Ended::Dropped));
                 }
                 return Ok(Some(Ended::Logout(eresult::describe(off.eresult(), ""))));
@@ -3306,6 +3365,7 @@ impl Online {
                 self.running.insert(app_id, 0);
                 self.stop_flags.insert(app_id, stop_flag.clone());
                 self.official.insert(app_id, dir.to_path_buf());
+                self.host_games.insert(app_id);
                 #[cfg(not(windows))]
                 let overlay = if launch::app_overlay_enabled(app_id) {
                     self.ipc.overlay_port().map(|port| {
@@ -4046,6 +4106,13 @@ impl Online {
 
 /// Connection changes and the offline cache.
 impl Online {
+    /// Steam keeps one gaming session. While a game's windowless host holds
+    /// ours — and for a moment after it lets go — a logon comes back as
+    /// `LoggedInElsewhere`.
+    fn host_holds_account(&self) -> bool {
+        !self.host_games.is_empty() || self.host_released.is_some_and(|at| at.elapsed() < HOST_RELEASE_GRACE)
+    }
+
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
             self.link = link;
@@ -4558,6 +4625,26 @@ mod tests {
         let emoticon = [("Game", "app_365360"), ("item_class", "item_class_4")];
         assert_eq!(super::card_set(emoticon.iter().copied(), "365360-:goblin:"), None);
         assert_eq!(super::card_set([("Rarity", "Rare")].iter().copied(), "AK-47 | Redline"), None);
+    }
+
+    #[test]
+    fn a_kick_from_a_running_host_is_temporary() {
+        assert!(super::logoff_is_temporary(super::eresult::LOGGED_IN_ELSEWHERE, true));
+        assert!(super::logoff_is_temporary(super::eresult::LOGON_SESSION_REPLACED, true));
+    }
+
+    #[test]
+    fn a_kick_from_another_computer_still_signs_out() {
+        assert!(!super::logoff_is_temporary(super::eresult::LOGGED_IN_ELSEWHERE, false));
+        assert!(!super::logoff_is_temporary(super::eresult::LOGON_SESSION_REPLACED, false));
+    }
+
+    #[test]
+    fn maintenance_is_temporary_with_or_without_a_host() {
+        assert!(super::logoff_is_temporary(super::eresult::SERVICE_UNAVAILABLE, false));
+        assert!(super::logoff_is_temporary(3, false));
+        assert!(super::logoff_is_temporary(16, false));
+        assert!(!super::logoff_is_temporary(super::eresult::EXPIRED, true));
     }
 }
 
