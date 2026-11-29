@@ -611,19 +611,24 @@ const HOST_RELEASE_POLL: Duration = Duration::from_secs(15);
 /// How long Steam can keep refusing our logon after the host lets go.
 const HOST_RELEASE_GRACE: Duration = Duration::from_secs(30);
 
+/// Steam says the account is in use by another session (`LoggedInElsewhere` or
+/// `LogonSessionReplaced`).
+fn account_is_elsewhere(code: i32) -> bool {
+    matches!(code, eresult::LOGGED_IN_ELSEWHERE | eresult::LOGON_SESSION_REPLACED)
+}
+
 /// Whether Steam ending our session is temporary: maintenance, a busy server,
 /// or a running game's windowless host signing in on the same account (Steam
 /// then keeps one gaming session and drops ours). Anything else means the saved
 /// login is gone and the player has to sign in again.
 fn logoff_is_temporary(code: i32, host_running: bool) -> bool {
     matches!(code, 3 | 16 | eresult::SERVICE_UNAVAILABLE | eresult::TRY_ANOTHER_CM)
-        || (host_running && matches!(code, eresult::LOGGED_IN_ELSEWHERE | eresult::LOGON_SESSION_REPLACED))
+        || (host_running && account_is_elsewhere(code))
 }
 
 /// Whether a failed logon only says another session has the account.
 fn is_logged_in_elsewhere(e: &Error) -> bool {
-    matches!(e, Error::Net(net::Error::EResult(code, _))
-        if matches!(*code, eresult::LOGGED_IN_ELSEWHERE | eresult::LOGON_SESSION_REPLACED))
+    matches!(e, Error::Net(net::Error::EResult(code, _)) if account_is_elsewhere(*code))
 }
 
 fn unix_now() -> u64 {
@@ -1917,13 +1922,12 @@ async fn online(
                 st.stop_flags.remove(&app_id);
                 st.launch_layouts.remove(&app_id);
                 st.official.remove(&app_id);
-                // The host signed in on its own CM session; when the last one
-                // exits, the account is free again.
-                let host_game = st.host_games.remove(&app_id);
-                if host_game {
+                // The host signed in on its own CM session; once it exits, the
+                // account is free again.
+                let host_let_go = st.host_games.remove(&app_id);
+                if host_let_go {
                     st.host_released = Some(std::time::Instant::now());
                 }
-                let host_let_go = host_game && st.host_games.is_empty();
                 if st.pad_users.remove(&app_id) {
                     crate::pads::stop();
                 }
@@ -1967,27 +1971,27 @@ async fn online(
                 }
             }
             _ = sleep_until(retry_at), if retry_at.is_some() && !connecting => {
-                retry_at = None;
-                // The windowless host is signed in for a running game, and
-                // Steam keeps one gaming session: logging on now would only be
-                // refused (or would kick the game). Wait for it to exit, which
+                // A running game's windowless host is signed in, and Steam keeps
+                // one gaming session: logging on now would only be refused (or
+                // would kick the game). Look again once it exits — that
                 // schedules an immediate retry.
                 if !st.host_games.is_empty() {
                     retry_at = Some(tokio::time::Instant::now() + HOST_RELEASE_POLL);
-                    continue;
+                } else {
+                    retry_at = None;
+                    connecting = true;
+                    let attempt = match st.link {
+                        Link::Reconnecting { attempt, .. } => attempt,
+                        _ => 1,
+                    };
+                    st.reconnect_in(attempt, Duration::ZERO, sink);
+                    let mut acc = store::find(&st.account).unwrap_or_else(|| account.clone());
+                    acc.refresh_token = st.refresh_token.clone();
+                    let tx = rc_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(reconnect(acc).await);
+                    });
                 }
-                connecting = true;
-                let attempt = match st.link {
-                    Link::Reconnecting { attempt, .. } => attempt,
-                    _ => 1,
-                };
-                st.set_link(Link::Reconnecting { attempt, retry_in: 0 }, sink);
-                let mut acc = store::find(&st.account).unwrap_or_else(|| account.clone());
-                acc.refresh_token = st.refresh_token.clone();
-                let tx = rc_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(reconnect(acc).await);
-                });
             }
             Some(result) = rc_rx.recv() => {
                 connecting = false;
@@ -2016,9 +2020,7 @@ async fn online(
                             }
                             Link::Reconnecting { attempt, .. } => {
                                 let next = attempt + 1;
-                                let wait = backoff(next);
-                                st.set_link(Link::Reconnecting { attempt: next, retry_in: wait }, sink);
-                                retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(wait as u64));
+                                retry_at = Some(st.reconnect_in(next, Duration::from_secs(backoff(next) as u64), sink));
                             }
                             _ => {}
                         }
@@ -2030,9 +2032,7 @@ async fn online(
                     Err(e) if !(st.host_holds_account() && is_logged_in_elsewhere(&e)) => return Ok(e.to_string()),
                     Err(e) => {
                         tracing::info!("can't sign back in while the windowless host holds the account: {e}");
-                        let wait = HOST_RELEASE_POLL.as_secs() as u32;
-                        st.set_link(Link::Reconnecting { attempt: 1, retry_in: wait }, sink);
-                        retry_at = Some(tokio::time::Instant::now() + HOST_RELEASE_POLL);
+                        retry_at = Some(st.reconnect_in(1, HOST_RELEASE_POLL, sink));
                     }
                 }
             }
@@ -4111,6 +4111,12 @@ impl Online {
     /// `LoggedInElsewhere`.
     fn host_holds_account(&self) -> bool {
         !self.host_games.is_empty() || self.host_released.is_some_and(|at| at.elapsed() < HOST_RELEASE_GRACE)
+    }
+
+    /// Show "Reconnecting…" and say when the next attempt is due.
+    fn reconnect_in(&mut self, attempt: u32, wait: Duration, sink: &Sink) -> tokio::time::Instant {
+        self.set_link(Link::Reconnecting { attempt, retry_in: wait.as_secs() as u32 }, sink);
+        tokio::time::Instant::now() + wait
     }
 
     fn set_link(&mut self, link: Link, sink: &Sink) {
